@@ -1,0 +1,221 @@
+name: Build Messs release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semver version without v
+        required: true
+      source_ref:
+        description: Tag or commit in the private source repository
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_REPO: a1804927460-bot/messs-releases
+  SOURCE_REPO: a1804927460-bot/messs-app
+  MESSS_SUPABASE_URL: https://trmbhcniijedpmohkbzx.supabase.co
+  MESSS_SUPABASE_PUBLISHABLE_KEY: sb_publishable_mmQneqiqS_p1eoCY2TdAXA_Zs_gc6D1
+  MESSS_AI_GATEWAY_URL: https://messs-app-production.up.railway.app
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate version and create draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version: $VERSION" >&2; exit 1; }
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            draft="$(gh release view "$tag" --repo "$RELEASE_REPO" --json isDraft --jq .isDraft)"
+            test "$draft" = true || { echo "Release $tag already exists and is public." >&2; exit 1; }
+          else
+            gh release create "$tag" --repo "$RELEASE_REPO" --target main --draft \
+              --title "Messs $tag" --notes "Messs $tag desktop update for Windows and macOS."
+          fi
+
+  windows-release:
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - name: Check out private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix gateway ci
+
+      - name: Bundle document preview tools
+        shell: pwsh
+        run: |
+          $libreOffice = Join-Path $env:ProgramFiles 'LibreOffice'
+          $libreOfficeExe = Join-Path $libreOffice 'program\soffice.exe'
+          if (-not (Test-Path $libreOfficeExe)) {
+            $version = '26.2.3'
+            $msi = Join-Path $env:RUNNER_TEMP "LibreOffice-$version.msi"
+            $url = "https://download.documentfoundation.org/libreoffice/stable/$version/win/x86_64/LibreOffice_${version}_Win_x86-64.msi"
+            Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing -TimeoutSec 300
+            $install = Start-Process msiexec.exe -ArgumentList @('/i', $msi, '/qn', '/norestart') -PassThru
+            if (-not $install.WaitForExit(300000)) {
+              Stop-Process -Id $install.Id -Force -ErrorAction SilentlyContinue
+              throw 'LibreOffice installation timed out.'
+            }
+            if ($install.ExitCode -notin @(0, 3010)) { throw "LibreOffice installation failed: $($install.ExitCode)" }
+          }
+          choco install imagemagick.app --no-progress -y --execution-timeout=600
+          $imageMagick = Get-ChildItem -Directory $env:ProgramFiles |
+            Where-Object Name -Like 'ImageMagick-*' |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not (Test-Path $libreOfficeExe)) { throw 'LibreOffice is unavailable.' }
+          if (-not $imageMagick -or -not (Test-Path (Join-Path $imageMagick.FullName 'magick.exe'))) { throw 'ImageMagick is unavailable.' }
+          Remove-Item build-resources/tools/libreoffice -Recurse -Force
+          Remove-Item build-resources/tools/imagemagick -Recurse -Force
+          Copy-Item $libreOffice build-resources/tools/libreoffice -Recurse
+          Copy-Item $imageMagick.FullName build-resources/tools/imagemagick -Recurse
+
+      - name: Set release configuration
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          npm version $env:VERSION --no-git-tag-version --allow-same-version
+          $config = @{
+            supabaseUrl = $env:MESSS_SUPABASE_URL
+            supabasePublishableKey = $env:MESSS_SUPABASE_PUBLISHABLE_KEY
+            aiGatewayUrl = $env:MESSS_AI_GATEWAY_URL
+            githubOwner = 'a1804927460-bot'
+            githubRepo = 'messs-releases'
+          } | ConvertTo-Json
+          Set-Content -LiteralPath config/runtime.json -Value $config -Encoding utf8
+
+      - name: Test
+        run: npm test
+
+      - name: Build Windows updater
+        run: npm run release:win
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: Verify and upload Windows assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          $installer = Get-ChildItem release -Filter 'Messs-*-Setup.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'Windows installer was not generated.' }
+          $blockmap = Get-Item "$($installer.FullName).blockmap" -ErrorAction SilentlyContinue
+          if (-not $blockmap -or -not (Test-Path release/latest.yml)) { throw 'Windows updater files are incomplete.' }
+          $manifest = Get-Content -Raw release/latest.yml
+          if ($manifest -notmatch "(?m)^version:\s*$([regex]::Escape($env:VERSION))\s*$") { throw 'Windows updater version is incorrect.' }
+          gh release upload "v$env:VERSION" $installer.FullName $blockmap.FullName release/latest.yml --repo $env:RELEASE_REPO --clobber
+
+  macos-release:
+    needs: prepare-release
+    runs-on: macos-14
+    steps:
+      - name: Check out private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Set release configuration
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          node <<'NODE'
+          const fs = require('node:fs');
+          const config = {
+            supabaseUrl: process.env.MESSS_SUPABASE_URL,
+            supabasePublishableKey: process.env.MESSS_SUPABASE_PUBLISHABLE_KEY,
+            aiGatewayUrl: process.env.MESSS_AI_GATEWAY_URL,
+            githubOwner: 'a1804927460-bot',
+            githubRepo: 'messs-releases'
+          };
+          fs.writeFileSync('config/runtime.json', `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+          NODE
+
+      - name: Test
+        run: npm test
+
+      - name: Build macOS updater
+        run: npm run release:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: Verify and upload macOS assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test -f release/latest-mac.yml
+          test "$(find release -maxdepth 1 -name 'Messs-*-x64.dmg' | wc -l)" -ge 1
+          test "$(find release -maxdepth 1 -name 'Messs-*-arm64.dmg' | wc -l)" -ge 1
+          test "$(find release -maxdepth 1 -name 'Messs-*-x64.zip' | wc -l)" -ge 1
+          test "$(find release -maxdepth 1 -name 'Messs-*-arm64.zip' | wc -l)" -ge 1
+          grep -Eq "^version: $VERSION$" release/latest-mac.yml
+          shopt -s nullglob
+          assets=(release/latest-mac.yml release/*.dmg release/*.zip)
+          gh release upload "v$VERSION" "${assets[@]}" --repo "$RELEASE_REPO" --clobber
+
+  publish-release:
+    needs:
+      - windows-release
+      - macos-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify complete release and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          assets="$(gh release view "v$VERSION" --repo "$RELEASE_REPO" --json assets --jq '.assets[].name')"
+          for required in \
+            "Messs-$VERSION-x64-Setup.exe" \
+            "Messs-$VERSION-x64-Setup.exe.blockmap" \
+            latest.yml \
+            "Messs-$VERSION-x64.dmg" \
+            "Messs-$VERSION-arm64.dmg" \
+            "Messs-$VERSION-x64.zip" \
+            "Messs-$VERSION-arm64.zip" \
+            latest-mac.yml; do
+            grep -Fxq "$required" <<<"$assets" || { echo "Missing release asset: $required" >&2; exit 1; }
+          done
+          gh release edit "v$VERSION" --repo "$RELEASE_REPO" --draft=false --latest
