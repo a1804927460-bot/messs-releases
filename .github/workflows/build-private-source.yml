@@ -234,6 +234,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          SOURCE_ASSET: ${{ inputs.source_asset }}
         run: |
           set -euo pipefail
           assets="$(gh release view "v$VERSION" --repo "$RELEASE_REPO" --json assets --jq '.assets[].name')"
@@ -248,8 +249,8 @@ jobs:
             latest-mac.yml; do
             grep -Fxq "$required" <<<"$assets" || { echo "Missing release asset: $required" >&2; exit 1; }
           done
-          if [ -n '${{ inputs.source_asset }}' ]; then
-            asset_id="$(gh release view "v$VERSION" --repo "$RELEASE_REPO" --json assets --jq '.assets[] | select(.name == "${{ inputs.source_asset }}") | .id')"
+          if [ -n "$SOURCE_ASSET" ]; then
+            asset_id="$(gh api "repos/$RELEASE_REPO/releases/tags/v$VERSION" --jq '.assets[] | select(.name == env.SOURCE_ASSET) | .id')"
             test -n "$asset_id" && gh api --method DELETE "repos/$RELEASE_REPO/releases/assets/$asset_id"
           fi
           gh release edit "v$VERSION" --repo "$RELEASE_REPO" --draft=false --latest
